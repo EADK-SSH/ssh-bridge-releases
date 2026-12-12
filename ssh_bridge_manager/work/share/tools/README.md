@@ -2,6 +2,8 @@
 
 本目录随 ssh-bridge 打包，启动时同步到 `{work}/share/tools/`，供 Agent / 板端经 TFTP·NFS 拉取。
 
+> `eadk_board.py` 的唯一源码在仓库根目录；`make package` 会把它复制到本目录和包内 `work/share/tools/`，避免两份脚本漂移。
+
 | 文件 | 用途 |
 |------|------|
 | `eadk_board.py` | **推荐**：跨 Win/Linux 统一 CLI（控板 / `put` 上传 / `discover` 发现） |

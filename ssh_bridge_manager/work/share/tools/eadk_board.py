@@ -37,10 +37,11 @@ STABLE_NEED = 6
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
 LAN_PORTS = [(18071, "EADK1"), (38472, "SSHBM1")]
 FEAT_ORDER = [
-    "status", "log", "clear", "cmd", "send", "keys", "ctrlc", "write", "timestamp", "reconnect",
+    "status", "log", "log_clear", "mark", "command", "command_block", "agent_exec", "send_keys",
+    "write", "timestamp", "reconnect",
     "serial", "reboot", "power_on", "power_off", "soft-reboot", "uboot", "bootlog",
-    "probe", "health", "state", "login", "ensure", "run", "download", "help-url",
-    "action", "scan", "discover", "put", "to-board", "ls", "mkdir", "md5", "rm", "feedback",
+    "probe", "health", "state", "login", "ensure", "download", "help-url",
+    "action", "scan", "discover", "put", "ls", "mkdir", "md5", "abspath", "rm", "feedback",
 ]
 # 常见板控按钮（有则 +，无则不出现）；其它 /actions id 同样可调
 KNOWN_ACTION_IDS = ("power_on", "power_off", "reboot", "enter_uboot", "upgrade", "enter_upgrade_mode")
@@ -243,7 +244,8 @@ def cmd_discover(argv: Sequence[str], as_json: bool = False) -> int:
 class Client:
     def __init__(self, base: str, board: str, timeout: int = 60, reboot_wait: int = 60,
                  reboot_wait_set: bool = False, want_ts: bool = False, done_pat: str = "login:",
-                 user: str = "", passwd: str = "", as_json: bool = False):
+                 user: str = "", passwd: str = "", as_json: bool = False,
+                 note: str = "", session_id: str = ""):
         self.base = base.rstrip("/")
         self.board = board
         self.timeout = timeout
@@ -252,7 +254,9 @@ class Client:
         self.want_ts = want_ts
         self.done_pat = done_pat
         self.as_json = as_json
-        self.send_wait = 1.0  # send 子命令默认等待秒
+        self.note = (note or "").strip()  # 仅 command/command_block/agent_exec；建议登录后用
+        self.session_id = (session_id or os.environ.get("EADK_SESSION", "")).strip()
+        self.block_wait = 1.0  # command_block 默认 timeout 秒（对齐 -w）
         self.put_timeout = DEFAULT_PUT_TIMEOUT
         self.login_user = user or os.environ.get("EADK_USER", "")
         self.login_pass = passwd if passwd is not None else os.environ.get("EADK_PASS", "")
@@ -269,17 +273,24 @@ class Client:
         self.has_power_off = False
         self.has_soft_reboot = True
         self.action_ids: List[str] = []
-        self.uboot_char = " "
+        self.uboot_char = " <ctrl+c>"
         self.uboot_dur = 8.0
         self.uboot_int = 0.05
         self.uboot_mark = "=>"
         self._agent_api: Optional[bool] = None
         self._last_status: Dict[str, Any] = {}
 
+    def _headers(self, extra: Optional[dict] = None) -> dict:
+        h = dict(extra or {})
+        if self.session_id:
+            h["X-Agent-Session"] = self.session_id
+        return h
+
     def api_get(self, path: str, timeout: float = 120) -> Any:
         url = self.base + path
+        req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
                 ct = r.headers.get("Content-Type", "")
         except urllib.error.HTTPError as e:
@@ -303,9 +314,14 @@ class Client:
 
     def api_post(self, path: str, body: dict, timeout: float = 120) -> Any:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        if self.session_id and "session_id" not in body:
+            body = dict(body)
+            body["session_id"] = self.session_id
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             self.base + path, data=data,
-            headers={"Content-Type": "application/json; charset=utf-8"}, method="POST")
+            headers=self._headers({"Content-Type": "application/json; charset=utf-8"}),
+            method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
@@ -367,7 +383,7 @@ class Client:
         if self.ch_name in ("zk-hi3095", "kede-hi3095"):
             self.uboot_char, self.uboot_dur, self.uboot_int, self.uboot_mark = "U", 18.0, 0.05, "=>"
         else:
-            self.uboot_char, self.uboot_dur, self.uboot_int, self.uboot_mark = " ", 8.0, 0.05, "=>"
+            self.uboot_char, self.uboot_dur, self.uboot_int, self.uboot_mark = " <ctrl+c>", 8.0, 0.05, "=>"
 
     def fetch_login_credentials(self) -> List[Dict[str, str]]:
         """工程级候选账密（靠前优先）。来自 GET /agent/scan → login_credentials。"""
@@ -473,12 +489,22 @@ class Client:
         d.update(extra)
         return d
 
+    def note_fields(self) -> dict:
+        """可选 note：建议已登录 shell；login/uboot 时服务端会跳过。"""
+        if not self.note:
+            return {}
+        st = self.detect_state()
+        if st in ("login", "password", "uboot"):
+            warn(f"note 建议登录后再用（当前 {st}，服务端将跳过注记）")
+        return {"note": self.note}
+
     def feature_enabled(self, f: str) -> bool:
         always = {
-            "list", "status", "log", "clear", "cmd", "send", "keys", "ctrlc", "write", "timestamp",
-            "reconnect", "help-url", "probe", "health", "state", "login", "ensure", "run",
-            "download", "action", "scan", "feedback", "suggest", "bug",
-            "put", "to-board", "ls", "files", "mkdir", "md5", "rm", "delete",
+            "list", "status", "log", "log_clear", "mark", "command", "command_block", "agent_exec",
+            "send_keys", "write", "timestamp",
+            "reconnect", "help-url", "probe", "health", "state", "login", "ensure",
+            "download", "action", "scan", "feedback",
+            "put", "ls", "mkdir", "md5", "abspath", "rm",
         }
         if f in always:
             return True
@@ -527,7 +553,7 @@ class Client:
             )
 
     def feats_map(self) -> Dict[str, bool]:
-        skip = {"scan", "feedback", "suggest", "bug", "discover", "put", "to-board"}
+        skip = {"scan", "feedback", "discover", "put"}
         m = {f: self.feature_enabled(f) for f in FEAT_ORDER if f not in skip}
         for aid in self.action_ids:
             m[aid] = True
@@ -564,7 +590,7 @@ class Client:
             "features_minus": minus,
             "features": feats,
             "uboot_profile": {
-                "char": "<space>" if self.uboot_char == " " else self.uboot_char,
+                "char": self.uboot_char.strip() or "<space><ctrl+c>",
                 "duration": self.uboot_dur,
                 "interval": self.uboot_int,
                 "mark": self.uboot_mark,
@@ -580,7 +606,7 @@ class Client:
         self.api_post("/write", self.ch_body(data=data))
 
     def raw_command(self, cmd: str) -> None:
-        self.api_post("/command", self.ch_body(command=cmd))
+        self.api_post("/command", self.ch_body(command=cmd, **self.note_fields()))
 
     def do_reboot_any(self) -> None:
         if self.has_reboot:
@@ -696,7 +722,7 @@ class Client:
         print("支持功能（+ 可调 / - 勿调；不同板能力不同，以本表为准）:")
         shown = set()
         for f in FEAT_ORDER:
-            if f in ("scan", "feedback", "suggest", "bug", "discover", "put"):
+            if f in ("scan", "feedback", "discover", "put"):
                 continue
             shown.add(f)
             ok = self.feature_enabled(f)
@@ -725,19 +751,20 @@ class Client:
         if text and not text.endswith("\n"):
             sys.stdout.write("\n")
 
-    def cmd_clear(self) -> None:
+    def cmd_log_clear(self) -> None:
+        """对齐 POST /log/clear：之后 GET /log 只见新输出（复位游标，不清 ring）。"""
         self.load_channel()
         self.api_post("/log/clear", self.ch_body())
 
-    def cmd_keys(self, char: str, dur: float = 7.0, interval: float = 0.1) -> None:
-        """char/keys 可为序列：字面字节 + <ctrl+c> 等，按 interval 轮询 duration 秒。"""
+    def cmd_mark(self) -> None:
+        """同 log_clear（兼容旧名 mark）。"""
+        self.cmd_log_clear()
+
+    def cmd_send_keys(self, char: str, dur: float = 7.0, interval: float = 0.1) -> None:
+        """对齐 POST /send_keys：序列（字面字节 + <ctrl+c> 等）按 interval 轮询 duration 秒。"""
         self.load_channel()
-        # Prefer keys= for multi-token sequences; char= kept for compatibility.
         body = self.ch_body(keys=char, char=char, duration=dur, interval=interval)
         self.api_post("/send_keys", body, timeout=max(120.0, dur + 30))
-
-    def cmd_ctrlc(self) -> None:
-        self.cmd_keys("<ctrl+c>", 2.0, 0.1)
 
     def cmd_write(self, data: str) -> None:
         self.load_channel()
@@ -785,39 +812,32 @@ class Client:
         self.raw_command("reboot")
 
     def cmd_command(self, cmdline: str) -> None:
-        """纯异步单指令：仅 POST /command（串口/SSH-Link 中继通道，非传统 sshd）。
-        不阻塞、不等待；需自行 sleep 后再 log。复合/阻塞请用 send/cmd/run。
-        """
+        """对齐 POST /command：异步入队，不等输出。阻塞请用 command_block / agent_exec。"""
         self.require_connected()
         self.raw_command(cmdline)
         if self.as_json:
             print(json.dumps({"ok": True, "queued": True, "channel": self.ch_name, "command": cmdline}, ensure_ascii=False))
         else:
-            print(f"queued channel={self.ch_name} (async /command; sleep then log)")
+            print(f"queued channel={self.ch_name} (async /command; then log or command_block)")
 
-    def cmd_send(self, cmdline: str, wait_sec: Optional[float] = None) -> None:
-        """最原始下发：POST /command → sleep N 秒 → 返回新增日志。
-        不依赖 shell marker，U-Boot / 无 shell 环境也可用。
-        """
+    def cmd_command_block(self, cmdline: str, wait_sec: Optional[float] = None) -> None:
+        """对齐 POST /command_block：command → sleep(timeout) → 读 ring 增量。U-Boot/非 shell 可用。"""
         self.require_connected()
-        wait = self.send_wait if wait_sec is None else float(wait_sec)
+        wait = self.block_wait if wait_sec is None else float(wait_sec)
         if wait < 0:
-            raise Die("send 等待秒数须 >= 0")
-        before = self.fetch_log()
-        before_n = len(before)
-        self.raw_command(cmdline)
-        if wait > 0:
-            time.sleep(wait)
-        after = self.fetch_log()
-        if len(after) >= before_n and after[:before_n] == before:
-            delta = after[before_n:]
-        else:
-            # 日志被 clear/截断时退回全文尾部
-            delta = after[-8192:] if len(after) > 8192 else after
-        text = delta.replace("\r", "")
+            raise Die("command_block timeout 须 >= 0")
+        timeout = min(60.0, wait if wait > 0 else 2.0)
+        r = self.api_post(
+            "/command_block",
+            self.ch_body(command=cmdline, timeout=timeout, **self.note_fields()),
+            timeout=timeout + 30,
+        )
+        text = ""
+        if isinstance(r, dict):
+            text = str(r.get("output") or "").replace("\r", "")
         if self.as_json:
-            print(json.dumps({
-                "board": self.ch_name, "command": cmdline, "wait": wait, "output": text,
+            print(json.dumps(r if isinstance(r, dict) else {
+                "board": self.ch_name, "command": cmdline, "timeout": timeout, "output": text,
             }, ensure_ascii=False, indent=2))
         else:
             sys.stdout.write(text)
@@ -838,14 +858,14 @@ class Client:
         return clean.strip("\n")
 
     def exec_shell(self, cmdline: str, *, print_out: bool = True) -> str:
-        """已在 shell 时阻塞执行；返回输出（可选择是否打印）。"""
+        """对齐 POST /agent/exec：已在 shell 时阻塞执行；返回输出。"""
         self.require_connected()
-        self.require_feat("cmd")
+        self.require_feat("agent_exec")
         st = self.detect_state()
         if st in ("login", "password"):
-            raise Die(f"当前在 {st}，请先: login  或用 run")
+            raise Die(f"当前在 {st}，请先: login  或 ensure")
         if st == "uboot":
-            raise Die("当前在 U-Boot，不能执行 Linux cmd")
+            raise Die("当前在 U-Boot，请用 command_block；agent_exec 仅 Linux shell")
         if st == "disconnected":
             raise Die("未连接")
         if st == "unknown":
@@ -855,7 +875,7 @@ class Client:
             try:
                 r = self.api_post(
                     "/agent/exec",
-                    self.ch_body(command=cmdline, timeout=self.timeout),
+                    self.ch_body(command=cmdline, timeout=self.timeout, **self.note_fields()),
                     timeout=float(self.timeout) + 30,
                 )
                 if isinstance(r, dict):
@@ -883,12 +903,12 @@ class Client:
                 return out
             st = self.detect_state()
             if st in ("login", "password"):
-                raise Die(f"命令似乎打到了 {st} 提示符（未登录）。请: login 或 run")
+                raise Die(f"命令似乎打到了 {st} 提示符（未登录）。请: login 或 ensure")
             if time.time() - start >= self.timeout:
                 raise Die(f"timeout {self.timeout}s 等待 {marker}（state={self.detect_state()}）")
             time.sleep(POLL_INTERVAL)
 
-    def cmd_cmd(self, cmdline: str) -> None:
+    def cmd_agent_exec(self, cmdline: str) -> None:
         self.exec_shell(cmdline, print_out=True)
 
     def cmd_probe(self) -> None:
@@ -1178,18 +1198,6 @@ class Client:
         else:
             raise Die(f"无法 ensure: state={st}")
 
-    def cmd_run(self, cmdline: str) -> None:
-        # silence ensure chatter
-        import io
-        buf = io.StringIO()
-        old = sys.stdout
-        sys.stdout = buf
-        try:
-            self.cmd_ensure()
-        finally:
-            sys.stdout = old
-        self.cmd_cmd(cmdline)
-
     def wait_mark(self, mark: str, timeout: float) -> str:
         start = time.time()
         log = ""
@@ -1236,9 +1244,9 @@ class Client:
         self.ensure_powered("any")
         wait_s = self.reboot_wait_sec()
         self.cmd_timestamp("on" if self.want_ts else "off")
-        self.cmd_clear()
+        self.cmd_mark()
         self.do_reboot_any()
-        self.cmd_keys(self.uboot_char, self.uboot_dur, self.uboot_int)
+        self.cmd_send_keys(self.uboot_char, self.uboot_dur, self.uboot_int)
         print(self.wait_mark(self.uboot_mark, wait_s).replace("\r", ""))
 
     def cmd_bootlog(self) -> None:
@@ -1248,7 +1256,7 @@ class Client:
         self.ensure_powered("any")
         wait_s = self.reboot_wait_sec()
         self.cmd_timestamp("on" if self.want_ts else "off")
-        self.cmd_clear()
+        self.cmd_mark()
         self.do_reboot_any()
         print(self.wait_boot(wait_s, self.done_pat).replace("\r", ""))
 
@@ -1264,7 +1272,8 @@ class Client:
 
     def cmd_help_url(self) -> None:
         self.load_channel()
-        print(f"{self.base}/help/{self.ch_name}")
+        # Agent 接口网页是 /agent-help/，不是 /help/
+        print(f"{self.base}/agent-help/{self.ch_name}")
 
     def api_post_bytes(self, path: str, data: bytes, timeout: float = 300) -> Any:
         req = urllib.request.Request(
@@ -1325,6 +1334,19 @@ class Client:
             print(json.dumps(data, ensure_ascii=False, indent=2))
         else:
             print(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False))
+
+    def cmd_abspath(self, rel: str = "") -> None:
+        """相对 share → 主机绝对路径：GET /tftp/abspath"""
+        path = (rel or "").strip().lstrip("/")
+        q = urllib.parse.quote(path, safe="/")
+        data = self.api_get(f"/tftp/abspath?path={q}", timeout=30)
+        if self.as_json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return
+        if isinstance(data, dict) and data.get("abspath"):
+            print(data["abspath"])
+            return
+        print(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False))
 
     def cmd_rm(self, rel: str) -> None:
         rel = (rel or "").strip().lstrip("/")
@@ -1539,176 +1561,6 @@ class Client:
             err = (r.stderr or r.stdout or "").strip()
             raise Die(f"scp failed ({r.returncode}): {err}")
 
-    def cmd_to_board(self, args: Sequence[str]) -> None:
-        """把 Agent 主机本地文件送到板：scp-pull → scp-push(tcp_forward) → share(tftp/nfs/http)。"""
-        pos, kv = self._parse_kv_args(args)
-        if not pos:
-            raise Die(
-                "to-board <本地文件> [板端路径] [--method=auto|scp-pull|scp-push|share] "
-                "[--board-ip=] [--host-ip=] [--host-user=] [--board-user=]"
-            )
-        local = os.path.abspath(pos[0])
-        if not os.path.isfile(local):
-            raise Die(f"本地文件不存在: {pos[0]}")
-        dest = pos[1] if len(pos) > 1 else f"/tmp/{os.path.basename(local)}"
-        method = (kv.get("method") or "auto").strip().lower()
-        host_ip = (kv.get("host_ip") or "").strip() or self.resolve_board_net_host_ip()
-        host_user = (
-            (kv.get("host_user") or "").strip()
-            or os.environ.get("EADK_HOST_USER", "")
-            or os.environ.get("USERNAME")
-            or os.environ.get("USER")
-            or "root"
-        )
-        board_user = (
-            (kv.get("board_user") or "").strip()
-            or os.environ.get("EADK_BOARD_USER", "")
-            or self.login_user
-            or "root"
-        )
-        self.cmd_ensure()
-        board_ip = (kv.get("board_ip") or "").strip()
-        if not board_ip and method in ("auto", "scp-push"):
-            try:
-                board_ip = self.detect_board_ip(host_ip)
-            except Die as e:
-                if method == "scp-push":
-                    raise
-                warn(str(e))
-
-        tried: List[str] = []
-        errors: List[str] = []
-
-        def try_scp_pull() -> bool:
-            tried.append("scp-pull")
-            if not self.board_ping_host(host_ip):
-                errors.append(f"scp-pull: 板 ping {host_ip} 不通")
-                return False
-            # 板拉主机：私钥在板，公钥在主机 authorized_keys；BatchMode 免密
-            remote = f"{host_user}@{host_ip}:{local.replace(chr(92), '/')}"
-            q_remote = remote.replace("'", "'\\''")
-            q_dest = dest.replace("'", "'\\''")
-            out = self.exec_shell(
-                f"mkdir -p \"$(dirname '{q_dest}')\" 2>/dev/null; "
-                f"scp -o BatchMode=yes -o StrictHostKeyChecking=no -o ConnectTimeout=8 "
-                f"'{q_remote}' '{q_dest}'; echo SCP_RC:$?",
-                print_out=False,
-            )
-            m = re.search(r"SCP_RC:(\d+)", out or "")
-            if m and m.group(1) == "0":
-                return True
-            errors.append(f"scp-pull failed: {(out or '')[-400:]}")
-            return False
-
-        def try_scp_push() -> bool:
-            tried.append("scp-push")
-            if not board_ip:
-                errors.append("scp-push: 缺 board_ip")
-                return False
-            try:
-                port = self.map_tcp_forward_port(board_ip)
-            except Die as e:
-                errors.append(f"scp-push map: {e}")
-                return False
-            try:
-                self.local_scp(
-                    [
-                        "-P", str(port),
-                        "-o", "BatchMode=yes",
-                        "-o", "StrictHostKeyChecking=no",
-                        "-o", "ConnectTimeout=8",
-                        local,
-                        f"{board_user}@127.0.0.1:{dest}",
-                    ],
-                    timeout=float(self.timeout),
-                )
-                return True
-            except Die as e:
-                errors.append(f"scp-push: {e}")
-                return False
-
-        def try_share() -> bool:
-            tried.append("share")
-            rel = f"{self.ch_name}/{os.path.basename(local)}"
-            try:
-                self.cmd_put(local, rel)
-            except Die as e:
-                errors.append(f"share put: {e}")
-                return False
-            # 开 TFTP（惯例只开不关）
-            try:
-                self.api_post("/tftp/config", {"enable": True}, timeout=20)
-            except Die as e:
-                warn(f"tftp enable: {e}")
-            serverip = host_ip
-            try:
-                st = self.api_get("/tftp/status", timeout=10)
-                if isinstance(st, dict) and (st.get("bind_ip") or "").strip():
-                    serverip = st["bind_ip"].strip()
-            except Die:
-                pass
-            http_port = urllib.parse.urlparse(self.base).port or 18071
-            q_dest = dest.replace("'", "'\\''")
-            q_rel = rel.replace("'", "'\\''")
-            # tftp → wget/http → nfs
-            script = (
-                f"mkdir -p \"$(dirname '{q_dest}')\" 2>/dev/null; "
-                f"ok=0; "
-                f"if command -v tftp >/dev/null 2>&1; then "
-                f"  (cd \"$(dirname '{q_dest}')\" && tftp -g -r '{q_rel}' {serverip} && "
-                f"   mv -f \"$(basename '{q_rel}')\" '{q_dest}' && ok=1) 2>/tmp/.eadk_tf || true; "
-                f"fi; "
-                f"if [ \"$ok\" != 1 ] && command -v wget >/dev/null 2>&1; then "
-                f"  wget -q -O '{q_dest}' 'http://{serverip}:{http_port}/share/{q_rel}' && ok=1 || true; "
-                f"fi; "
-                f"if [ \"$ok\" != 1 ] && command -v curl >/dev/null 2>&1; then "
-                f"  curl -fsS -o '{q_dest}' 'http://{serverip}:{http_port}/share/{q_rel}' && ok=1 || true; "
-                f"fi; "
-                f"if [ \"$ok\" != 1 ]; then "
-                f"  mkdir -p /mnt/eadk_share 2>/dev/null; "
-                f"  mount -t nfs -o nolock,vers=3,tcp {serverip}:/share /mnt/eadk_share 2>/tmp/.eadk_nfs || true; "
-                f"  if [ -f /mnt/eadk_share/{q_rel} ]; then cp -f /mnt/eadk_share/{q_rel} '{q_dest}' && ok=1; fi; "
-                f"fi; "
-                f"echo SHARE_RC:$ok; ls -l '{q_dest}' 2>/dev/null | head -n 1"
-            )
-            out = self.exec_shell(script, print_out=False)
-            if re.search(r"SHARE_RC:1", out or ""):
-                return True
-            errors.append(f"share pull: {(out or '')[-500:]}")
-            return False
-
-        order = []
-        if method == "auto":
-            order = [try_scp_pull, try_scp_push, try_share]
-        elif method == "scp-pull":
-            order = [try_scp_pull]
-        elif method in ("scp-push", "tcp_forward", "forward"):
-            order = [try_scp_push]
-        elif method == "share":
-            order = [try_share]
-        else:
-            raise Die(f"未知 --method={method}（auto|scp-pull|scp-push|share）")
-
-        used = ""
-        for fn in order:
-            name = fn.__name__.replace("try_", "")
-            print(f"to-board try {name} local={local} -> {dest} host_ip={host_ip} board_ip={board_ip or '-'}")
-            if fn():
-                used = name
-                break
-        if not used:
-            raise Die("to-board 全部失败: " + " | ".join(errors) if errors else "to-board 失败")
-        info = {
-            "ok": True, "method": used, "tried": tried, "local": local, "dest": dest,
-            "host_ip": host_ip, "board_ip": board_ip or None, "host_user": host_user,
-            "board_user": board_user,
-        }
-        if self.as_json:
-            print(json.dumps(info, ensure_ascii=False, indent=2))
-        else:
-            print(f"to_board_ok method={used} dest={dest} board_ip={board_ip or '-'} host_ip={host_ip}")
-
-
 def detect_state_from_log(log: str, is_ssh: bool, connected: bool) -> str:
     if not connected:
         return "disconnected"
@@ -1752,49 +1604,39 @@ HELP_TOPICS = {
     "put": "put <本地> <share相对路径> [chunk] — 分片上传；MD5 校验；失败重传；-t 总超时默认 3600s\n"
            "  例: eadk_board.py -B http://10.168.21.236:18081 put ./uImage ok3568/uImage\n"
            "      eadk_board.py -B http://10.168.21.236:18081 -t 7200 put ./rootfs.ext4 board/rootfs.ext4",
-    "to-board": "to-board <本地> [板端路径] — 工程文件送到板（优先 CLI）\n"
-                "  阶梯 auto: ①板 ping 通板网 host → 板 scp 拉主机(密钥免密)\n"
-                "            ②开 tcp_forward → 主机 scp 推板\n"
-                "            ③put share → 板 tftp/wget/nfs 拉\n"
-                "  --method=auto|scp-pull|scp-push|share\n"
-                "  --board-ip= --host-ip= --host-user= --board-user=\n"
-                "  密钥: 拉=私钥在板/公钥在主机; 推=私钥在主机/公钥在板 authorized_keys\n"
-                "  例: eadk_board.py -b ok3568 to-board ./Image /tmp/Image\n"
-                "      eadk_board.py -b ok3568 to-board ./a.bin /tmp/a.bin --method=share",
     "ls": "ls [path] — 列 share 目录（GET /tftp/files）\n"
           "  例: eadk_board.py -B http://10.168.21.236:18081 ls\n"
           "      eadk_board.py -B http://10.168.21.236:18081 ls tools",
     "mkdir": "mkdir <path> — 建 share 目录\n"
              "  例: eadk_board.py -B http://10.168.21.236:18081 mkdir ok3568/out",
+    "abspath": "abspath [path] — 相对 share → 主机绝对路径（GET /tftp/abspath）\n"
+               "  例: eadk_board.py -B http://10.168.21.236:18081 abspath tools/eadk_board.py",
     "md5": "md5 <path> — 校验 share 文件 MD5\n"
            "  例: eadk_board.py -B http://10.168.21.236:18081 md5 ok3568/uImage",
     "rm": "rm <path> — 删除 share 文件/目录\n"
           "  例: eadk_board.py -B http://10.168.21.236:18081 rm ok3568/old.bin",
-    "files": "files — 同 ls",
-    "delete": "delete — 同 rm",
     "status": "status — 通道 agent 状态 JSON\n"
               "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 status",
     "log": "log [lines N|chars N] — 读日志\n"
            "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 log\n"
            "      eadk_board.py -B http://10.168.21.236:18081 -b ok3568 log lines 50\n"
            "      eadk_board.py -B http://10.168.21.236:18081 -b ok3568 log chars 4000",
-    "clear": "clear — 清空日志\n"
-             "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 clear",
-    "cmd": "cmd <命令> — 已在 shell 时阻塞执行（等 echo 标记；复合进阶）\n"
-           "  通道: 串口/SSH-Link 中继 ring，不是传统 sshd\n"
-           "  流程: POST /command「cmd; echo end_…」→ 轮询 GET /log 直到标记\n"
-           "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 cmd 'ls /'",
-    "command": "command <命令> — 纯异步单指令（保留原始 Agent API）\n"
-               "  仅 POST /command → 立即 queued；串口异步，不会等输出\n"
-               "  用法: eadk_board.py -b NAME command 'uname -a'\n"
-               "        # 再自行 sleep / eadk_board.py -b NAME log\n"
-               "  与 send 区别: send=command+等待+读log；command=只下发",
-    "send": "send <命令> — 原始下发+短等+读 log（U-Boot / 非 shell 也可用）\n"
-            "  通道: 串口/SSH-Link 中继（非传统 SSH）；底层仍是异步 POST /command\n"
-            "  流程: POST /command → sleep N 秒（默认 1，-w 可改）→ GET /log 增量\n"
-            "  例: eadk_board.py -b zk-hi3095 send 'printenv'\n"
-            "      eadk_board.py -b zk-hi3095 -w 2 send 'help'\n"
-            "      eadk_board.py -b zk-hi3095 -w 0.5 send 'version'",
+    "log_clear": "log_clear — 对齐 POST /log/clear（之后 /log 只见新输出；复位游标，不清 ring）\n"
+                 "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 log_clear",
+    "mark": "mark — 同 log_clear（兼容旧名）\n"
+            "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 mark",
+    "command": "command <命令> — 对齐 POST /command（异步，不等输出）\n"
+               "  例: eadk_board.py -b NAME command 'uname -a'\n"
+               "      # 再自行 sleep / eadk_board.py -b NAME log",
+    "command_block": "command_block <命令> — 对齐 POST /command_block\n"
+                     "  流程: command → sleep(timeout) → 读 ring 增量；-w 为 timeout（默认 1，上限 60）\n"
+                     "  U-Boot / 非 shell 首选\n"
+                     "  例: eadk_board.py -b zk-hi3095 command_block 'printenv'\n"
+                     "      eadk_board.py -b zk-hi3095 -w 2 command_block 'help'",
+    "agent_exec": "agent_exec <命令> — 对齐 POST /agent/exec（已在 Linux shell）\n"
+                  "  可选 --note '说明'：只写日志不下发；建议 ensure/login 后再用\n"
+                  "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 agent_exec 'ls /'\n"
+                  "      eadk_board.py -b ok3568 --note '查内核' agent_exec 'uname -a'",
     "login": "login [user [pass]] — 串口登录；无参则按优先级尝试\n"
              "  1) 通道 target_username/password\n"
              "  2) GET /agent/scan → login_credentials（靠前优先）\n"
@@ -1802,10 +1644,6 @@ HELP_TOPICS = {
              "  试对后 POST /channel/configure persist 写回该通道\n"
              "  例: eadk_board.py -b ok3568 login\n"
              "      eadk_board.py -b ok3568 login root mypass",
-    "run": "run <命令> — ensure + cmd（日常 shell 首选）\n"
-           "  流程: ensure(可 power_on/login) → 同 cmd\n"
-           "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 run 'uname -a'\n"
-           "      eadk_board.py -B http://10.168.21.236:18081 -b ok3568 -t 120 run 'make -j4'",
     "action": "action <id> — 调用板上真实按钮（GET /actions 有的 id）\n"
               "  常见: power_on / power_off / reboot / enter_uboot / upgrade / enter_upgrade_mode\n"
               "  也可直接: eadk_board.py -b NAME enter_uboot\n"
@@ -1820,11 +1658,9 @@ HELP_TOPICS = {
              "      eadk_board.py -B http://10.168.21.236:18081 -b ok3568 state",
     "ensure": "ensure — 确保在 shell（可自动上电/登录）\n"
               "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 ensure",
-    "keys": "keys <序列> [dur秒] [interval秒] — 轮询发键（字面字节 + <ctrl+c> 等）\n"
-            "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 keys ' ' 8 0.05\n"
-            "      eadk_board.py -B http://10.168.21.236:18081 -b ok3568 keys ' <ctrl+c>ab' 8 0.05",
-    "ctrlc": "ctrlc — 发送 Ctrl+C\n"
-             "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 ctrlc",
+    "send_keys": "send_keys <序列> [dur秒] [interval秒] — 对齐 POST /send_keys\n"
+                 "  例: eadk_board.py -b ok3568 send_keys ' <ctrl+c>' 8 0.05\n"
+                 "      eadk_board.py -b ok3568 send_keys '<ctrl+c>' 0.05 1",
     "write": "write <data> — 写原始字节/字符串\n"
              "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 write 'help\\n'",
     "timestamp": "timestamp on|off — 日志时间戳\n"
@@ -1851,22 +1687,18 @@ HELP_TOPICS = {
     "download": "download [path] — 下载内存日志到本地文件\n"
                 "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 download\n"
                 "      eadk_board.py -B http://10.168.21.236:18081 -b ok3568 download ok3568.log",
-    "help-url": "help-url — 打印 /help/<通道> 链接\n"
+    "help-url": "help-url — 打印 /agent-help/<通道> 链接（旧 /help/<通道> 仍兼容）\n"
                 "  例: eadk_board.py -B http://10.168.21.236:18081 -b ok3568 help-url",
-    "feedback": "feedback <kind> <陈述...> — 推送建议/Bug 到飞书（对齐 /help §6）\n"
+    "feedback": "feedback <kind> <陈述...> — 推送建议/Bug 到飞书（对齐 /agent-help §9）\n"
                 "  格式: [本机名][bug|建议|功能] 陈述\n"
                 "  例: eadk_board.py feedback bug '串口 reconnect 后 log 为空'\n"
-                "      eadk_board.py suggest '希望 bootlog 可自定义等待'",
-    "suggest": "suggest <陈述...> — 同 feedback 建议\n"
-               "  例: eadk_board.py suggest '希望…'",
-    "bug": "bug <陈述...> — 同 feedback bug\n"
-           "  例: eadk_board.py bug '现象与期望…'",
+                "      eadk_board.py feedback 建议 '希望 bootlog 可自定义等待'",
     "caps": "能力判定（必读）:\n"
             "  1) 先 scan 或 -b NAME list，只调用 + 项\n"
             "  2) ssh → -serial -uboot；键用 link=\n"
             "  3) /actions 有的按钮 id 都能调（action <id> 或同名子命令）\n"
-            "  4) 无 reboot 按钮仍可用 soft-reboot / bootlog / send\n"
-            "  5) connected=false → 先修串口/SSH，勿盲 run\n"
+            "  4) 无 reboot 按钮仍可用 soft-reboot / bootlog / command_block\n"
+            "  5) connected=false → 先修串口/SSH，勿盲 agent_exec\n"
             "  例: eadk_board.py -B http://10.168.21.236:18081 scan\n"
             "      eadk_board.py -B http://10.168.21.236:18081 -b ok3568 list",
 }
@@ -1879,32 +1711,33 @@ def usage() -> str:
 全局选项:
   -b NAME   通道名（默认 $EADK_BOARD）
   -B URL    桥 Base（默认 $EADK_BASE）
-  -t SEC    超时秒；cmd/run/uboot/bootlog 用；put 未指定时默认 3600
-  -w SEC    send 等待秒（默认 1）
+  -t SEC    超时秒；agent_exec/uboot/bootlog 用；put 未指定时默认 3600
+  -w SEC    command_block 的 timeout 秒（默认 1，上限 60）
   -T        bootlog/uboot 打开日志时间戳
   -p PAT    bootlog 完成特征（默认 login:）
-  -j        scan/state/list/discover/send 输出 JSON
+  -j        scan/state/list/discover/command_block 输出 JSON
+  --note S  可选注记（command/command_block/agent_exec；建议登录后用）
   -h        本摘要
 
 推荐开场:
   eadk_board.py discover              # 局域网找桥
   eadk_board.py -B http://桥:端口 scan
   eadk_board.py -b <名> list          # 只看该板 +/-
-  eadk_board.py -b <名> run 'uname -a'
-  eadk_board.py -b <名> command 'uname -a'     # 纯异步 POST /command
-  eadk_board.py -b <名> -w 1 send 'printenv'   # U-Boot/非shell（command+等+log）
-  eadk_board.py -b <名> login                  # 板账密→候选列表
-  eadk_board.py -b <名> action enter_uboot     # 有按钮才可
+  eadk_board.py -b <名> ensure
+  eadk_board.py -b <名> agent_exec 'uname -a'   # = POST /agent/exec
+  eadk_board.py -b <名> command 'uname -a'      # = POST /command 异步
+  eadk_board.py -b <名> -w 2 command_block 'printenv'  # = POST /command_block
+  eadk_board.py -b <名> login
+  eadk_board.py -b <名> action enter_uboot
   eadk_board.py ls tools
   eadk_board.py put ./uImage board/uImage
-  eadk_board.py -b <名> to-board ./Image /tmp/Image   # 板拉/转发推/share
   eadk_board.py feedback bug '现象...'
 
 下载 CLI:
   curl -sS -OJ \"$BASE/share/tools/eadk_board.py\"
   curl -sS -OJ \"$BASE/share/tools/eadk_board.md\"
 
-原始 HTTP: GET $BASE/help  /  GET $BASE/api/help
+原始 HTTP: GET $BASE/agent-help  /  GET $BASE/api/help（/help 兼容）
 高阶 HTTP: GET /agent/probe|/agent/state|/agent/scan  POST /agent/exec
 """
 
@@ -1930,9 +1763,11 @@ def cmd_help(topic: str = "") -> None:
     if topic in ("share_put", "upload"):
         print(HELP_TOPICS["put"])
         return
-    if topic in ("to_board", "fetch", "pull-to-board"):
-        print(HELP_TOPICS["to-board"])
-        return
+    if topic in ("send", "cmd", "run", "keys", "ctrlc", "clear", "exec"):
+        raise Die(
+            f"已移除别名 '{topic}'。请用与 /agent-help 同名的子命令："
+            "command / command_block / agent_exec / send_keys / mark"
+        )
     raise Die(f"无此帮助主题: {topic}")
 
 
@@ -1942,10 +1777,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("-b", dest="board", default=DEFAULT_BOARD)
     p.add_argument("-B", dest="base", default=DEFAULT_BASE)
     p.add_argument("-t", dest="timeout", type=int, default=None)
-    p.add_argument("-w", dest="send_wait", type=float, default=None)
+    p.add_argument("-w", dest="block_wait", type=float, default=None)
     p.add_argument("-T", dest="want_ts", action="store_true")
     p.add_argument("-p", dest="done_pat", default="login:")
     p.add_argument("-j", "--json", dest="as_json", action="store_true")
+    p.add_argument("--note", dest="note", default="",
+                   help="可选注记（仅 command/command_block/agent_exec；建议登录后用）")
+    p.add_argument("-S", "--session", dest="session_id", default="",
+                   help="Agent 会话 SID（头 X-Agent-Session；也可用 EADK_SESSION）")
     p.add_argument("-h", dest="show_help", action="store_true")
     args, rest = p.parse_known_args(argv)
     if args.show_help or not rest:
@@ -1964,9 +1803,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         user=os.environ.get("EADK_USER", ""),
         passwd=os.environ.get("EADK_PASS", "") if "EADK_PASS" in os.environ else "",
         as_json=args.as_json,
+        note=args.note or "",
+        session_id=args.session_id or "",
     )
-    if args.send_wait is not None:
-        c.send_wait = float(args.send_wait)
+    if args.block_wait is not None:
+        c.block_wait = float(args.block_wait)
     c.put_timeout = float(args.timeout) if args.timeout is not None else DEFAULT_PUT_TIMEOUT
 
     try:
@@ -1995,12 +1836,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             chunk = int(rest[2]) if len(rest) > 2 else 0
             c.cmd_put(rest[0], rest[1], chunk)
             return 0
-        if sub in ("to-board", "to_board", "fetch"):
-            if not rest:
-                raise Die("to-board <本地文件> [板端路径] [--method=auto|scp-pull|scp-push|share] ...")
-            c.cmd_to_board(rest)
-            return 0
-        if sub in ("ls", "files"):
+        if sub == "to-board":
+            raise Die(
+                "to-board 已移除（不稳定）。请用: put <本地> <share相对路径>，"
+                "板上再 tftp/wget/nfs 取；同网 scp 见 skill ssh-bridge-scp-key"
+            )
+        if sub == "ls":
             c.cmd_ls(rest[0] if rest else "")
             return 0
         if sub == "mkdir":
@@ -2013,7 +1854,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise Die("md5 <share相对路径>")
             c.cmd_md5(rest[0])
             return 0
-        if sub in ("rm", "delete"):
+        if sub == "abspath":
+            c.cmd_abspath(rest[0] if rest else "")
+            return 0
+        if sub == "rm":
             if not rest:
                 raise Die("rm <share相对路径>")
             c.cmd_rm(rest[0])
@@ -2024,23 +1868,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if sub == "log":
             c.cmd_log(rest)
             return 0
-        if sub == "clear":
-            c.cmd_clear()
+        if sub in ("log_clear", "mark"):
+            c.cmd_log_clear()
             return 0
-        if sub == "cmd":
+        if sub == "agent_exec":
             if not rest:
-                raise Die("cmd <命令...>")
-            c.cmd_cmd(" ".join(rest))
+                raise Die("agent_exec <命令...>  （= POST /agent/exec）")
+            c.cmd_agent_exec(" ".join(rest))
             return 0
-        if sub in ("command", "raw-command"):
+        if sub == "command":
             if not rest:
-                raise Die("command <命令...>  （仅异步 POST /command，不读 log）")
+                raise Die("command <命令...>  （= POST /command 异步）")
             c.cmd_command(" ".join(rest))
             return 0
-        if sub == "send":
+        if sub == "command_block":
             if not rest:
-                raise Die("send <命令...>  （-w 秒，默认 1）")
-            c.cmd_send(" ".join(rest), wait_sec=c.send_wait)
+                raise Die("command_block <命令...>  （= POST /command_block；-w timeout）")
+            c.cmd_command_block(" ".join(rest), wait_sec=c.block_wait)
             return 0
         if sub == "action":
             if not rest:
@@ -2050,15 +1894,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if sub in KNOWN_ACTION_IDS:
             c.cmd_action(sub)
             return 0
-        if sub == "keys":
+        if sub == "send_keys":
             if not rest:
-                raise Die("keys <char> [dur] [interval]")
+                raise Die("send_keys <序列> [dur] [interval]  （= POST /send_keys）")
             dur = float(rest[1]) if len(rest) > 1 else 7.0
             interval = float(rest[2]) if len(rest) > 2 else 0.1
-            c.cmd_keys(rest[0], dur, interval)
-            return 0
-        if sub == "ctrlc":
-            c.cmd_ctrlc()
+            c.cmd_send_keys(rest[0], dur, interval)
             return 0
         if sub == "write":
             if not rest:
@@ -2109,11 +1950,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if sub == "ensure":
             c.cmd_ensure()
             return 0
-        if sub == "run":
-            if not rest:
-                raise Die("run <命令...>")
-            c.cmd_run(" ".join(rest))
-            return 0
         if sub == "download":
             c.cmd_download(rest[0] if rest else "")
             return 0
@@ -2124,16 +1960,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if len(rest) < 2:
                 raise Die("feedback <kind> <陈述...>")
             c.cmd_feedback(rest[0], " ".join(rest[1:]))
-            return 0
-        if sub == "suggest":
-            if not rest:
-                raise Die("suggest <陈述...>")
-            c.cmd_feedback("建议", " ".join(rest))
-            return 0
-        if sub == "bug":
-            if not rest:
-                raise Die("bug <陈述...>")
-            c.cmd_feedback("bug", " ".join(rest))
             return 0
         # 其它 /actions 自定义 id：有则当 action 调
         try:

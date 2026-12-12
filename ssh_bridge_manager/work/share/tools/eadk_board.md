@@ -4,7 +4,7 @@
 > 脚本：`GET <Base>/share/tools/eadk_board.py`（Python3 标准库，**Win/Linux 同一脚本**）  
 > 目录：`share/tools/`（兼容 `/tftp/download?path=tools/...`）
 
-**关系**：`GET /help` 原始 HTTP（权威）→ `/agent/*` 高阶 → `eadk_board.py` 本地封装。  
+**关系**：`GET /agent-help` HTTP（权威）→ `eadk_board.py` 子命令与 HTTP **同名**一对一封装（无平行别名）。  
 **铁律**：板名与能力以运行时为准；每次先 `discover` / `scan`，只调用该板 `+` 能力。
 
 ---
@@ -16,7 +16,7 @@
 | 名称 | 配置键 | 谁在用 | 典型用途 |
 |------|--------|--------|----------|
 | **内网 / 板侧** | `board_net.cidr` + `host_ip` | 板子 ↔ 桥的板网卡 | U-Boot `serverip`、TFTP、NFS、`tcp_forward`→板 `sshd` |
-| **外网 / Agent 侧** | `agent_net.cidr` + `host_ip` | Agent ↔ 桥的 HTTP | `EADK_BASE`、网页、`/help` 里的「Agent 外网 Base」 |
+| **外网 / Agent 侧** | `agent_net.cidr` + `host_ip` | Agent ↔ 桥的 HTTP | `EADK_BASE`、网页、`/agent-help` 里的「Agent 外网 Base」 |
 
 回退规则（空串=`自动`；配置页用下拉，不要手填）：
 
@@ -33,7 +33,7 @@
 | `tcp_forward` | 本机 `port_base+末字节` → 板侧 sshd | 仅当**没有**系统 `~/.ssh/config` LocalForward 时再用 |
 | Tunnel `map_inbound_ssh` | 把入站口映到公网 **28xxx** | 不是板网 22xxx 转发 |
 
-`GET /agent/scan` 返回 `board_net` / `agent_net` / `nets_hint`；`GET /help` 文首有双网段表。
+`GET /agent/scan` 返回 `board_net` / `agent_net` / `nets_hint`；`GET /agent-help` 文首有双网段表（`/help` 为兼容别名）。
 
 下文示例（请换成你环境的 **Agent 外网** Base）：
 
@@ -70,7 +70,7 @@ curl.exe -sS -OJ "$EADK_BASE/share/tools/eadk_board.md"
 python eadk_board.py discover
 python eadk_board.py -B http://10.168.21.236:18081 scan
 python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 list
-python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 run 'uname -a'
+python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 agent_exec 'uname -a'
 ```
 
 环境变量：`EADK_BASE` `EADK_BOARD` `EADK_USER` `EADK_PASS` `EADK_HOST`（仅反馈本机名）`EADK_PUT_CHUNK`  
@@ -81,40 +81,45 @@ python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 run 'uname -a'
 
 ## 2. 能力规则（必读）
 
-| 条件 | 影响 |
-|------|------|
-| `type=ssh` / `ssh-link` | 无 serial/uboot；查询键用 **`link=`**（不是板侧 sshd，是 SSH-Link 中继） |
-| `type=serial` | 查询键用 **`board=`** |
-| `/actions` 有某按钮 | 对应 id 为 `+`，可用 `action <id>` 或同名子命令 |
-| 无 reboot 按钮 | 仍可用 `soft-reboot`、`bootlog`、`send` / `command` |
-| `connected=false` | 先修连接，勿盲 `run` |
+| 条件                      | 影响                                                       |
+| ----------------------- | -------------------------------------------------------- |
+| `type=ssh` / `ssh-link` | 无 serial/uboot；查询键用 `**link=**`（不是板侧 sshd，是 SSH-Link 中继） |
+| `type=serial`           | 查询键用 `**board=**`                                        |
+| `/actions` 有某按钮         | 对应 id 为 `+`，可用 `action <id>` 或同名子命令                      |
+| 无 reboot 按钮             | 仍可用 `soft-reboot`、`bootlog`、`command_block` / `command`  |
+| `connected=false`       | 先修连接，勿盲 `agent_exec`                                     |
 
 ```text
-+ run           ← 可以调
++ agent_exec    ← 可以调（= POST /agent/exec）
 + enter_uboot   ← 该板 /actions 有此按钮
 - upgrade       ← 该板没有，勿调
 ```
 
 ---
 
-## 3. 指令执行逻辑（流程）
+## 3. 指令执行逻辑（与 `/agent-help` 同名）
 
-`/command` = **异步**写通道（串口/SSH-Link ring），**立刻**返回；不是传统 SSH，也不等输出。
+通道写 = 串口/SSH-Link ring，**不是**板侧 `sshd:22`。
 
-| 子命令 | 流程 | 何时用 |
-|--------|------|--------|
-| `command` | 仅 `POST /command` → queued | 只要下发、自己再 sleep/log |
-| `send` | `POST /command` → sleep N（默认 1，`-w`）→ `GET /log` 增量 | U-Boot / 非 shell |
-| `cmd` | 标记阻塞（可 `/agent/exec`） | 已在 Linux shell |
-| `run` | `ensure`（可上电/login）→ 同 `cmd` | 日常 shell **首选** |
-| `login` | 板 `target_*` → `login_credentials` → 写回 persist | 进 shell 前 |
-| `bootlog` | clear → reboot → 等待 → log | 抓启动 |
-| `uboot` / `action` | 见下 | 按钮或抢键 |
-| `feedback` | 飞书 `[本机名][bug\|建议\|功能]` | 反馈 |
-| `to-board` | 见 §3.12b：scp-pull → scp-push → share | 主机工程文件→板 **首选** |
+| CLI 子命令 | HTTP | 何时用 |
+|------------|------|--------|
+| `command` | `POST /command` | 异步下发，自己再 sleep/`log` |
+| `command_block` | `POST /command_block` | 短阻塞；`-w`=timeout；U-Boot/非 shell |
+| `agent_exec` | `POST /agent/exec` | 已在 Linux shell；等 end 标记 |
+| `send_keys` | `POST /send_keys` | 按键/抢 U-Boot |
+| `log_clear` / `mark` | `POST /log/clear` | 清视图：之后 `/log` 只见新输出 |
+| `write` | `POST /write` | 原始字节 |
+| `login` / `ensure` | 登录 / 确保 shell | 进 shell 前 |
+| `bootlog` | clear→reboot→log | 抓启动 |
+| `uboot` / `action` | 按钮或抢键 | 见下 |
+| `feedback` | 飞书反馈 | §9 |
+| `help-url` | 打印 `/agent-help/<通道>` | 单板手册链接 |
 
-**已移除对外 `exec` 别名**；阻塞执行用 `cmd`/`run` 或 `POST /agent/exec`。  
-送文件到板：**优先本 CLI `to-board`**；无 Python 时按 `GET /help` §3.4 原始 HTTP。
+可选 `--note '说明'`：仅作用于 `command` / `command_block` / `agent_exec`，只写日志不下发；**建议 `ensure`/`login` 进 shell 后再用**（login/uboot 下服务端跳过）。
+
+**不要**再使用已删除名：`send`/`cmd`/`run`/`keys`/`ctrlc`/`clear`/`to-board`。  
+需「先 ensure 再执行」时显式两步：`ensure` → `agent_exec`。  
+送文件：用 **`put` 上传到 share**，板上再 `tftp`/`wget`/`nfs` 取；同网可手工 `scp`（见 skill `ssh-bridge-scp-key`）。
 
 ---
 
@@ -127,7 +132,7 @@ python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 run 'uname -a'
 | `-B URL` | 桥 Base | `-B http://172.16.33.54:18071` |
 | `-b 名` | 通道名 | `-b zk-hi3095` |
 | `-t 秒` | 超时 / 启动等待 | `-t 120` |
-| `-w 秒` | `send` 等待（默认 1） | `-w 2` |
+| `-w 秒` | `command_block` 的 timeout（默认 1） | `-w 2` |
 | `-T` | bootlog 打开时间戳 | 见 `bootlog` |
 | `-p PAT` | bootlog 完成特征 | `-p login:` |
 | `-j` | JSON 输出 | `scan -j` |
@@ -183,28 +188,26 @@ python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 status
 `probe` 常见结果：`shell` / `login` / `uboot` / `disconnected` / `unknown`。  
 `health` 断线时 exit `2`。
 
-### 4.5 run / cmd / send / command — 在通道上执行（非板侧 sshd）
+### 4.5 command / command_block / agent_exec
 
-`run` = 先 `ensure`（可自动上电/登录）再执行，**日常 shell 首选**。  
-`cmd` = 已在 shell 时阻塞执行（内部可走 `/agent/exec`）。  
-`send` = `command` + 短等 + 读 log，**U-Boot / 非 shell 首选**。  
-`command` = 纯异步 `POST /command`（不读 log）。
+| 子命令 | = HTTP | 说明 |
+|--------|--------|------|
+| `command` | `/command` | 异步，不读输出 |
+| `command_block` | `/command_block` | 短阻塞；U-Boot/非 shell **首选**；`-w`=timeout |
+| `agent_exec` | `/agent/exec` | 已在 Linux shell；需先 `login`/`ensure` |
 
 ```bash
-# 自动 ensure 后跑 shell 命令
-python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 run 'uname -a'
-# 长任务加大超时
-python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 -t 120 run 'make -j4'
-# 已在 shell 时直接 cmd
-python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 cmd 'ls /'
+# shell：先 ensure 再 agent_exec
+python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 ensure
+python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 agent_exec 'uname -a'
+python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 -t 120 agent_exec 'make -j4'
+
 # 纯异步
 python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 command 'uname -a'
 
-# U-Boot / 非 shell：原始下发
-python eadk_board.py -B http://172.16.33.54:18071 -b zk-hi3095 send 'printenv'
-# 等 2 秒再读 log
-python eadk_board.py -B http://172.16.33.54:18071 -b zk-hi3095 -w 2 send 'help'
-python eadk_board.py -B http://172.16.33.54:18071 -b zk-hi3095 -w 0.5 send 'version'
+# U-Boot / 非 shell
+python eadk_board.py -B http://172.16.33.54:18071 -b zk-hi3095 command_block 'printenv'
+python eadk_board.py -B http://172.16.33.54:18071 -b zk-hi3095 -w 2 command_block 'help'
 ```
 
 勿对 Linux shell 下发 `exit`（会退回 `login:`）。
@@ -219,26 +222,28 @@ python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 login root mypass
 
 也可用环境变量：`EADK_USER` / `EADK_PASS`。
 
-### 3.7 log / clear / download — 日志
+### 3.7 log / log_clear / download — 日志
 
 ```bash
 python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 log
 python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 log lines 50
 python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 log chars 4000
-python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 clear
+python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 log_clear
 python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 download
 python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 download ok3568-boot.log
 ```
 
-### 3.8 keys / ctrlc / write — 底层按键与写字节
+`mark` 同 `log_clear`（兼容旧名）。清完再 `log` 只见新输出。
+
+### 3.8 send_keys / write — 按键与写字节
 
 ```bash
-python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 ctrlc
+python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 send_keys '<ctrl+c>' 0.05 1
+python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 send_keys ' <ctrl+c>' 8 0.05
 python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 write 'help\n'
-python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 keys ' ' 8 0.05
 ```
 
-`keys`：字符、持续秒、间隔秒（抢 U-Boot 时常用空格）。
+`send_keys`：字符、持续秒、间隔秒。抢 U-Boot 用前导空格的 ` <ctrl+c>`（与 `/agent-help` 一致）。勿用已删别名 `keys`/`ctrlc`。
 
 ### 3.9 timestamp / reconnect / serial — 串口侧杂项
 
@@ -296,22 +301,13 @@ python eadk_board.py -B http://10.168.21.236:18081 md5 ok3568/uImage
 python eadk_board.py -B http://10.168.21.236:18081 rm ok3568/old.bin
 ```
 
-### 3.12b to-board — 主机工程文件送到板（首选）
+### 3.13 help-url — 打印该板 `/agent-help/<通道>` 链接
 
-阶梯（`--method=auto`）：① 板 ping 通板网主机 → 板 `scp` 拉；② 开 `tcp_forward` → 主机 `scp` 推；③ `put` share → 板 tftp/http/nfs 拉。
-
-```bash
-python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 to-board ./Image /tmp/Image
-python eadk_board.py -b ok3568 to-board ./a.bin /tmp/a.bin --method=share
-python eadk_board.py -b ok3568 to-board ./a.bin --board-ip=192.168.137.100 --method=scp-push
-```
-
-密钥：拉=私钥在板、公钥在主机；推=私钥在主机、公钥在板 `authorized_keys`。无 CLI 时见 `GET /help` §3.4。
-
-### 3.13 help-url — 打印该板 /help 链接
+权威路径是 **`/agent-help`**（单板页 `/agent-help/<名>`）。旧 `/help`、`/help/<名>` 仍兼容跳转同一内容。
 
 ```bash
 python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 help-url
+# → http://10.168.21.236:18081/agent-help/ok3568
 ```
 
 ### 4.14 feedback / suggest / bug — 建议与缺陷
@@ -330,7 +326,7 @@ python eadk_board.py bug '现象与期望…'
 ```bash
 python eadk_board.py help
 python eadk_board.py help caps
-python eadk_board.py help run
+python eadk_board.py help agent_exec
 python eadk_board.py help put
 python eadk_board.py help discover
 ```
@@ -345,17 +341,16 @@ python eadk_board.py discover
 python eadk_board.py -B http://10.168.21.236:18081 scan
 python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 list
 python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 health
-python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 run 'uname -a'
+python eadk_board.py -B http://10.168.21.236:18081 -b ok3568 agent_exec 'uname -a'
 python eadk_board.py -B http://10.168.21.236:18081 put ./Image ok3568/Image
 ```
 
 | 组合 | 行为 |
 |------|------|
 | `run` | `ensure`（可自动上电）+ 阻塞执行 |
-| `bootlog` | clear → 重启 → 等到 `-p` → 打日志 |
+| `bootlog` | log_clear → 重启 → 等到 `-p` → 打日志 |
 | `uboot` | 有按钮则 `action enter_uboot`；否则 clear→重启→抢键 |
-| `put` | 分片上传 + MD5 校验/重传（默认超时 1h） |
-| `to-board` | 主机文件→板：scp-pull / tcp_forward 推 / share |
+| `put` | 分片上传 + MD5 校验/重传（默认超时 1h）；板上再拉 share |
 | `ls/mkdir/md5/rm` | share 列目录/建目录/校验/删除 |
 
 ---
@@ -369,7 +364,7 @@ python eadk_board.py -B http://10.168.21.236:18081 put ./Image ok3568/Image
 | `不支持: xxx` | 该板 `-` 能力，换命令 |
 | `当前在 login/password` | 用 `run` 或 `login` |
 | `当前在 U-Boot` | 不能 `cmd`；先启动或继续 uboot |
-| `timeout` | 加大 `-t`；或 `ctrlc` / `reboot` |
+| `timeout` | 加大 `-t`；或 `send_keys '<ctrl+c>'` / `reboot` |
 | HTTP `423` | 其它 Agent 持有 `/lock` |
 | `网络/服务不可达` | 检查 `-B` / 桥是否在跑；可先 `discover` |
 
@@ -391,8 +386,7 @@ curl -s -X POST -H 'Content-Type: application/json' \
 |-----|------|
 | `discover` | UDP `EADK1@18071` / `SSHBM1@38472` |
 | `scan` / `state` | `/agent/scan` `/agent/state` |
-| `put` | `POST /tftp/upload` + `GET /tftp/md5`（校验/重传） |
-| `to-board` | `/agent/exec` ping+scp；`/tcp_forward/*`+本机 scp；或 put+板拉 |
+| `put` | `POST /tftp/upload` + `GET /tftp/md5`（校验/重传）；板上再拉 |
 | `ls/mkdir/md5/rm` | `/tftp/files` `/tftp/mkdir` `/tftp/md5` `/tftp/delete` |
 | `run` / `cmd` | `/agent/exec` 或 `/command`+标记 |
 | `reboot` | `POST /action` `id=reboot` |
