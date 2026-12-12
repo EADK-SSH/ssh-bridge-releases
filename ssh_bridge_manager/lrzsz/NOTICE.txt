@@ -1,0 +1,4 @@
+lrzsz 0.12.21rc (Windows x86_64 build, trzsz win-get package)
+sz.exe / rz.exe are GPL-2.0-or-later; msys-2.0.dll is the MSYS2 runtime.
+Bundled only to provide the ZMODEM sender used by ssh-bridge (sz --tcp-client).
+Source: https://github.com/trzsz/lrzsz / https://github.com/trzsz/trzsz-go
