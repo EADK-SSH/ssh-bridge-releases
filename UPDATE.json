@@ -1,10 +1,10 @@
 {
   "arch": "x86_64",
-  "zip": "ssh_bridge_manager-windows-x86_64-20261214-191108.zip",
+  "zip": "ssh_bridge_manager-windows-x86_64-20261214-191853.zip",
   "branch": "windows_x86_64",
-  "url_legacy": "https://github.com/EADK-SSH/ssh-bridge-releases/releases/download/v20261214-191108/ssh_bridge_manager-windows-20261214-191108.zip",
-  "zip_legacy": "ssh_bridge_manager-windows-20261214-191108.zip",
+  "url_legacy": "https://github.com/EADK-SSH/ssh-bridge-releases/releases/download/v20261214-191853/ssh_bridge_manager-windows-20261214-191853.zip",
+  "zip_legacy": "ssh_bridge_manager-windows-20261214-191853.zip",
   "platform": "windows",
-  "version": "20261214-191108",
-  "url": "https://github.com/EADK-SSH/ssh-bridge-releases/releases/download/v20261214-191108/ssh_bridge_manager-windows-x86_64-20261214-191108.zip"
+  "version": "20261214-191853",
+  "url": "https://github.com/EADK-SSH/ssh-bridge-releases/releases/download/v20261214-191853/ssh_bridge_manager-windows-x86_64-20261214-191853.zip"
 }
