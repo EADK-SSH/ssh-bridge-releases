@@ -1,10 +1,10 @@
 {
-  "platform": "linux",
-  "url": "https://github.com/EADK-SSH/ssh-bridge-releases/releases/download/v20261214-170826/ssh_bridge_manager-linux-x86_64-20261214-170826.zip",
   "arch": "x86_64",
-  "zip": "ssh_bridge_manager-linux-x86_64-20261214-170826.zip",
-  "url_legacy": "https://github.com/EADK-SSH/ssh-bridge-releases/releases/download/v20261214-170826/ssh_bridge_manager-linux-20261214-170826.zip",
-  "version": "20261214-170826",
-  "zip_legacy": "ssh_bridge_manager-linux-20261214-170826.zip",
-  "branch": "linux_x86_64"
+  "zip": "ssh_bridge_manager-linux-x86_64-20261214-172520.zip",
+  "branch": "linux_x86_64",
+  "url_legacy": "https://github.com/EADK-SSH/ssh-bridge-releases/releases/download/v20261214-172520/ssh_bridge_manager-linux-20261214-172520.zip",
+  "zip_legacy": "ssh_bridge_manager-linux-20261214-172520.zip",
+  "platform": "linux",
+  "version": "20261214-172520",
+  "url": "https://github.com/EADK-SSH/ssh-bridge-releases/releases/download/v20261214-172520/ssh_bridge_manager-linux-x86_64-20261214-172520.zip"
 }
